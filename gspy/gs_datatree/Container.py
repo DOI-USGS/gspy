@@ -407,9 +407,8 @@ class Container:
     def scatter(self, *args, **kwargs):
         self._obj.dataset.gs.scatter(*args, **kwargs)
 
-    def subset(self, key, value):
-        out = self._obj.dataset
-        return out.where(out[key]==value, drop=True)
+    def subset(self, key, value, **kwargs):
+        return self._obj.dataset.gs.subset(key, value, drop=kwargs.pop('drop', True), **kwargs)
 
     def add_timestamp(self, *args, **kwargs):
         self._obj.dataset.gs.add_timestamp(*args, **kwargs)

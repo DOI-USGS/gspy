@@ -3,13 +3,17 @@ import json
 import matplotlib.pyplot as plt
 
 from pprint import pprint
+from typing import Hashable
 import numpy as np
 from numpy import all, arange, asarray, diff, median, r_, zeros
 from datetime import datetime
+from pyproj import Transformer
 from ..gs_dataarray.DataArray import DataArray
 from ..gs_dataarray.Coordinate import Coordinate
 
 from ..utilities import same_length_lists, deprecated
+from ..utilities.CRS import CRS
+from ..utilities.maths import haversine_distance
 from ..utilities.encoding import dataset_encoding
 from ..metadata.Metadata import Metadata
 from ..gs_dataarray.Spatial_ref import Spatial_ref
@@ -75,6 +79,152 @@ class Dataset:
     @property
     def spatial_ref(self):
         return self._obj['spatial_ref']
+
+    def _variable_by_standard_name(self, names, fallback=None) -> Hashable:
+        """The name of the first variable whose standard_name is in ``names``.
+
+        The names are a preference order, so projected x wins over a lon
+        column even when the dataset lists lon first. Falls back to the
+        variable called ``fallback``, and to None when neither is present.
+
+        """
+        for name in names:
+            for var in self._obj.variables:
+                if self._obj[var].attrs.get('standard_name') == name:
+                    return var
+
+        return fallback if fallback in self._obj else None
+
+    @property
+    def line_variable(self) -> Hashable:
+        """The variable that names each row's line, or None when there is one line.
+
+        A variable whose standard_name is 'line' or 'line_number'; a group
+        with no such variable is a single line.
+
+        """
+        return self._variable_by_standard_name(('line', 'line_number'))
+
+    def _xy_names(self) -> tuple:
+        """The names of the x and y coordinates, by standard_name then by name."""
+        x = self._variable_by_standard_name(('projection_x_coordinate', 'longitude'), 'x')
+        y = self._variable_by_standard_name(('projection_y_coordinate', 'latitude'), 'y')
+        assert x is not None and y is not None, \
+            ValueError("Dataset carries no x and y coordinates, by standard_name or by the names 'x' and 'y'")
+
+        return x, y
+
+    def xy(self) -> tuple:
+        """The station positions as (x, y) numpy arrays, in the CRS's units.
+
+        Returns
+        -------
+        out : tuple of numpy.ndarray
+
+        """
+        x, y = self._xy_names()
+        return self._obj[x].values, self._obj[y].values
+
+    def lonlat(self) -> tuple:
+        """The station positions as (longitude, latitude) numpy arrays, in degrees.
+
+        x and y are transformed from the spatial_ref's CRS to EPSG:4326; a
+        geographic dataset passes through. None when the dataset has no
+        spatial_ref.
+
+        Returns
+        -------
+        out : tuple of numpy.ndarray, or None
+
+        """
+        if 'spatial_ref' not in self._obj:
+            return None
+
+        x, y = self.xy()
+        attrs = self._obj['spatial_ref'].attrs
+
+        if attrs.get('crs_wkt') is not None:
+            crs = CRS.from_wkt(str(attrs['crs_wkt']).replace("'", '"'))
+        else:
+            crs = CRS.from_cf(dict(attrs))
+
+        if crs.is_geographic:
+            return x, y
+
+        return Transformer.from_crs(crs, 'EPSG:4326', always_xy=True).transform(x, y)
+
+    def line_rows(self) -> dict:
+        """The row positions of each line, along the line variable's dimension.
+
+        Cheap enough to compute once and hold. Positions, not a mask, so a
+        caller can ``isel`` a lazy file and read only a line's rows.
+
+        Returns
+        -------
+        out : dict
+            Line value to a slice when its rows are contiguous, else an
+            array of positions. A group with no line variable is one line
+            keyed None; a group with no tabular dimension gives an empty dict.
+
+        """
+        name = self.line_variable
+
+        if name is None:
+            if 'index' not in self._obj.dims:
+                return {}
+            return {None: slice(0, self._obj.sizes['index'])}
+
+        values = self._obj[name].values
+        unique, inverse = np.unique(values, return_inverse=True)
+
+        # Group the rows into runs per line (stable, so file order holds within
+        # a line) and note where each line's run starts and ends in that order.
+        order = np.argsort(inverse, kind='stable')
+        ends = np.r_[np.flatnonzero(np.diff(inverse[order])), len(values) - 1]
+        starts = np.r_[0, ends[:-1] + 1]
+        counts = np.bincount(inverse)
+
+        # A run whose file rows span exactly its own count is contiguous.
+        out = {}
+        for k in range(len(unique)):
+            key = unique[k]
+            key = key.item() if isinstance(key, np.generic) else key
+
+            first, last = order[starts[k]], order[ends[k]]
+            if last - first + 1 == counts[k]:
+                out[key] = slice(int(first), int(last) + 1)
+            else:
+                out[key] = np.flatnonzero(inverse == k)
+
+        return out
+
+    def distance_along_lines(self) -> np.ndarray:
+        """Cumulative distance travelled along each line, restarting at its first row.
+
+        Straight-line steps in the CRS's units when projected, haversine
+        metres when geographic.
+
+        Returns
+        -------
+        out : numpy.ndarray
+
+        """
+        x, y = self.xy()
+        out = np.zeros(x.shape[0])
+
+        # Walk each line's own rows, so lines interleaved in the file still
+        # measure along themselves rather than across their neighbours.
+        for positions in self.line_rows().values():
+            px, py = x[positions], y[positions]
+
+            if self.is_projected:
+                segments = np.sqrt(np.diff(px)**2 + np.diff(py)**2)
+            else:
+                segments = haversine_distance(px[:-1], py[:-1], px[1:], py[1:])
+
+            out[positions] = np.r_[0.0, np.cumsum(segments)]
+
+        return out
 
     def add_bounds_to_coordinate(self, name, **kwargs):
         """Adds bounds to a coordinate.
@@ -514,13 +664,14 @@ class Dataset:
 
         x = kwargs.pop('x', 'x')
 
+        # Anything other than 'distance' is a horizontal coordinate, found by
+        # standard_name when it is 'x' or 'y' and by name otherwise.
         if x == 'distance':
-            x, y = self._obj['x'].values, self._obj['y'].values
-            x = np.hstack([0.0, np.sqrt(np.cumsum(np.diff(x))**2.0 + np.cumsum(np.diff(y))**2.0)])
-            xlabel = f"Distance ({self._obj['x'].attrs['units']})"
+            x = self.distance_along_line
+            xlabel = f"Distance ({x.attrs['units']})"
         else:
-            x = self._obj[x]
-            xlabel = f"x\n{self._obj['x'].gs.label}"
+            x = self.x_axis(x) if x in ('x', 'y') else self._obj[x]
+            xlabel = f"x\n{x.gs.label}"
 
         splot = plt.plot(x, self._obj[hue].values, **kwargs)
 
@@ -568,8 +719,8 @@ class Dataset:
 
         else:
 
-            x = self._obj[kwargs.pop('x', 'x')]
-            y = self._obj[kwargs.pop('y', 'y')]
+            x = self.x_axis(x) if x in ('x', 'y') else self._obj[x]
+            y = self.x_axis(y) if y in ('x', 'y') else self._obj[y]
 
             splot = plt.scatter(x.values, y.values, c=self._obj[hue].values, **kwargs)
 
@@ -749,7 +900,20 @@ class Dataset:
             return ds._obj
 
     def subset(self, key, value, **kwargs):
-        return self._obj.where(self._obj[key]==value, **kwargs)
+        """The rows where ``key`` takes ``value``.
+
+        Selecting the line variable slices its rows out of the dataset, so a
+        lazy file reads only those rows and no NaN-filled rows are kept; any
+        other key falls back to a masked ``where``.
+
+        """
+        name = self.line_variable
+        if name is not None and key == name:
+            rows = self.line_rows()
+            if value in rows:
+                return self._obj.isel({self._obj[name].dims[0]: rows[value]})
+
+        return self._obj.where(self._obj[key] == value, **kwargs)
 
     def interpolate(self, dx, dy, variable, **kwargs):
         from geobipy import Point
@@ -758,14 +922,21 @@ class Dataset:
         pc3d.interpolate()
 
     def plot_cross_section(self, line_number, variable, hang_from='elevation', **kwargs):
-
-        keys = ['line', variable, 'layer_depth_bnds']
+        """Draw one line's model section, as a geobipy Model pcolor."""
+        keys = [variable, 'layer_depth_bnds']
 
         if hang_from is not None:
             keys.append(hang_from)
 
-        subset = self._obj[keys]
-        subset = subset.where(subset.line == line_number, drop=True)
+        # Slice the line's rows out rather than mask them, so a lazy file
+        # reads only the section being drawn.
+        name = self.line_variable
+        if name is None:
+            subset = self._obj[keys]
+        else:
+            rows = self.line_rows()
+            assert line_number in rows, ValueError(f"line {line_number} is not a line in this dataset")
+            subset = self._obj[keys].isel({self._obj[name].dims[0]: rows[line_number]})
 
         from geobipy import StatArray, RectilinearMesh2D, Model
 
@@ -790,25 +961,26 @@ class Dataset:
 
     @property
     def distance_along_line(self):
-        # Check the crs
-        if self.is_projected:
-            out = np.sqrt((self._obj['x'] - self._obj['x'][0])**2.0 + (self._obj['y'] - self._obj['y'][0])**2.0)
-            out.attrs['standard_name'] = 'Distance'
-            out.attrs['units'] = self._obj['x'].attrs['units']
-            return out
+        """:meth:`distance_along_lines` carried as a coordinate, in the CRS's units.
 
-        else:
-            # Haversine
-            from ..utilities.maths import haversine_distance
-            out = haversine_distance(self._obj['x'], self._obj['y'], self._obj['x'][0], self._obj['y'][0])
-            out.attrs['standard_name'] = 'Distance'
-            out.attrs['units'] = 'm'
-            return out
+        Returns
+        -------
+        out : xarray.DataArray
+
+        """
+        x, _ = self._xy_names()
+        x = self._obj[x]
+
+        out = xr_DataArray(self.distance_along_lines(), dims=x.dims, coords=x.coords,
+                           attrs=x.attrs | {'standard_name': 'Distance',
+                                            'units': x.attrs['units'] if self.is_projected else 'm'})
+        return out
 
     def x_axis(self, axis):
-
-        if axis in ['x', 'y']:
-            return self._obj[axis]
+        """The horizontal axis for a profile: 'x', 'y', or 'distance' along the line."""
+        if axis in ('x', 'y'):
+            names = self._xy_names()
+            return self._obj[names[0] if axis == 'x' else names[1]]
         elif axis == 'distance':
             return self.distance_along_line
 
