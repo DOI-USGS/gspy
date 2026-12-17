@@ -4,6 +4,7 @@ Bound to the abc contract - a handler exposes ``df``, ``metadata``, ``columns``,
 ``nrecords``, ``type`` and ``file_metadata`` - rather than to how any one format
 parses its file.
 """
+import io
 import re
 
 import numpy as np
@@ -162,6 +163,50 @@ class TestRead:
         read = open_datafile(RESOLVE_CSV, metadata={"line": {"units": "-"}})
         assert read.metadata["line"]["units"] == "-"
 
+    def test_a_text_column_with_a_blank_first_cell_stays_text(self, tmp_path):
+        """pandas 3 marks a text column's missing value as float NaN, so the
+        first row alone cannot say what type a column is: a Date column that
+        opens blank was being read as mixed-type and blanked by to_numeric.
+        """
+        path = tmp_path / "d.csv"
+        path.write_text("Line,Date\n1,\n2,2021-01-20\n3,2021-01-21\n")
+
+        read = open_datafile(str(path), metadata={})
+
+        assert read.df["Date"].notna().sum() == 2, "the values survived the read"
+        assert str(read.df["Date"].iloc[1]) == "2021-01-20"
+
+    def test_a_genuinely_mixed_column_is_still_coerced(self, tmp_path):
+        path = tmp_path / "d.csv"
+        path.write_text("id,v\n1,1\n2,\n3,2\n4,x\n")
+
+        read = open_datafile(str(path), metadata={})
+        assert read.df["v"].dtype.kind == "f"
+        assert np.isnan(read.df["v"].iloc[1])
+
+    def test_a_whitespace_delimited_file_reads_as_columns(self, tmp_path):
+        path = tmp_path / "d.txt"
+        path.write_text("fid line\n1 2\n3 4\n")
+        assert list(open_datafile(str(path), metadata={}).df.columns) == ["fid", "line"]
+
+    def test_a_single_column_header_with_spaces_is_not_split(self, tmp_path):
+        path = tmp_path / "d.txt"
+        path.write_text("some header\n1\n2\n")
+        read = open_datafile(str(path), metadata={})
+        assert list(read.df.columns) == ["some header"]
+        assert read.df["some header"].tolist() == [1, 2]
+
+    def test_a_comma_file_still_reads_as_comma(self, tmp_path):
+        path = tmp_path / "d.csv"
+        path.write_text("a,b\n1,2\n")
+        assert list(open_datafile(str(path), metadata={}).df.columns) == ["a", "b"]
+
+    def test_an_explicit_sep_wins_over_the_sniff(self, tmp_path):
+        path = tmp_path / "d.txt"
+        path.write_text("fid line\n1 2\n3 4\n")
+        read = open_datafile(str(path), metadata={}, sep=",")
+        assert len(read.df.columns) == 1
+
     def test_read_without_metadata_works(self):
         """No metadata is a legitimate starting point - it is how a user gets to a
         template in the first place.
@@ -314,6 +359,30 @@ class TestTabularFromMemory:
         df = open_datafile(MAGNETICS_CSV).df
 
         magnetics_raw_data(df[df["Line"] == df["Line"].iloc[0]])
+
+    def test_a_text_column_with_a_missing_first_row_ingests(self):
+        """The delivered-CSV case: pandas 3 hands text columns as StringDtype and
+        the first Date of a flight can be blank. Tabular must not mistake such a
+        column for a numeric one and try to reduce it.
+        """
+        df = pd.read_csv(io.StringIO(
+            "easting,northing,Date\n1.0,2.0,\n3.0,4.0,2021-01-20\n"))
+        md = {"dataset_attrs": {"content": "text dates", "type": "data",
+                                "structure": "tabular", "mode": "ground",
+                                "method": "AEM", "instrument": "synthetic"},
+              "coordinates": {"x": "easting", "y": "northing"},
+              "variables": {"easting": {"standard_name": "easting", "long_name": "easting",
+                                        "units": "m"},
+                            "northing": {"standard_name": "northing", "long_name": "northing",
+                                         "units": "m"},
+                            "Date": {"standard_name": "date", "long_name": "acquisition date",
+                                     "units": "-", "missing_value": -9999.99}}}
+
+        ds = Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert ds["date"].dims == ("index",)
+        assert ds["date"].values[1] == "2021-01-20"
+        assert "valid_range" not in ds["date"].attrs
 
     def test_a_frame_with_no_metadata_still_offers_a_template(self):
         """The no-metadata escape hatch has to work for in-memory data too, and it
@@ -624,10 +693,188 @@ class TestColumnHeaderCounts:
         read = self._handler_for(["dbdt_lm_z", "dbdt_hm_z"], tmp_path)
         assert read.column_header_counts == {"dbdt_lm_z": 1, "dbdt_hm_z": 1}
 
+    def test_trailing_float_suffixes_collapse(self, tmp_path):
+        """A Tempest delivery names each gate by its time: S0X_time_1.086e-05 ..."""
+        read = self._handler_for(
+            ["alt", "S0X_time_1.086e-05", "S0X_time_3.256e-05", "S0X_time_5.426e-05"], tmp_path)
+        assert read.column_header_counts == {"alt": 1, "S0X_time": 3}
+
+    def test_mixed_float_forms_collapse(self, tmp_path):
+        read = self._handler_for(["ch_2.5e-5", "ch_0.0001", "ch_1.0e+00"], tmp_path)
+        assert read.column_header_counts == {"ch": 3}
+
+    def test_bracketed_float_suffixes_collapse(self, tmp_path):
+        read = self._handler_for(["dbdt[1.086e-05]", "dbdt[3.256e-05]"], tmp_path)
+        assert read.column_header_counts == {"dbdt": 2}
+
+    def test_a_non_finite_suffix_is_left_alone(self, tmp_path):
+        """'nan'/'inf' parse as floats but no Tabular pattern could ever read them."""
+        read = self._handler_for(["dbdt_nan", "dbdt_inf"], tmp_path)
+        assert read.column_header_counts == {"dbdt_nan": 1, "dbdt_inf": 1}
+
     def test_the_real_resolve_header_finds_its_wide_columns(self, resolve_csv):
         counts = resolve_csv.column_header_counts
         assert counts["spec256_down"] == 256
         assert counts["dres_150_by5m"] == 31
+
+
+class TestNumericColumnFolding:
+    """Wide columns fold into one variable ordered by the number in the header,
+    whether it is a gate index or a gate time."""
+
+    GATES = [1.086e-05, 3.256e-05, 5.426e-05]
+
+    @staticmethod
+    def _metadata(dimension, variable):
+        def meta(name):
+            return {"standard_name": name, "long_name": name, "units": "-"}
+
+        return {
+            "dataset_attrs": {"content": "wide channels", "type": "data", "structure": "tabular",
+                              "mode": "ground", "method": "AEM", "instrument": "synthetic"},
+            "coordinates": {"x": "easting", "y": "northing"},
+            "dimensions": {dimension: {**meta(dimension), "units": "s",
+                                       "discrete": True, "centers": TestNumericColumnFolding.GATES}},
+            "variables": {"easting": meta("easting"), "northing": meta("northing"),
+                          variable: {**meta("em_response"), "units": "pT/s",
+                                     "dimensions": ["index", dimension], "missing_value": -9999}},
+        }
+
+    def _fold(self, columns, dimension, variable):
+        """columns: [(suffix, value)]; each column carries its own value so the
+        folded row reads back as the columns' gate order."""
+        df = pd.DataFrame({"easting": [1.0], "northing": [2.0]})
+        for suffix, value in columns:
+            df[f"{variable}_{suffix}"] = value
+
+        return Tabular.read(df, metadata_file=self._metadata(dimension, variable),
+                            spatial_ref=SPATIAL_REF)
+
+    def test_float_suffixed_columns_fold_by_gate_order(self):
+        ds = self._fold([("5.426e-05", 5.426e-05),
+                         ("1.086e-05", 1.086e-05),
+                         ("3.256e-05", 3.256e-05)], "gate_time", "S0X_time")
+
+        assert "s0x_time" in ds
+        assert ds["s0x_time"].dims == ("index", "gate_time")
+        np.testing.assert_allclose(ds["gate_time"].values, self.GATES)
+        np.testing.assert_allclose(ds["s0x_time"].values[0], self.GATES,
+                                   err_msg="columns must fold in ascending gate-time order")
+
+    def test_mixed_float_forms_fold_and_sort(self):
+        ds = self._fold([("1.0e+00", 1.0), ("2.5e-5", 2.5e-5), ("0.0001", 1e-4)],
+                        "gate_time", "ch")
+
+        assert ds["ch"].dims == ("index", "gate_time")
+        np.testing.assert_allclose(ds["ch"].values[0], [2.5e-5, 1e-4, 1.0])
+
+    def test_integer_suffixed_columns_still_fold(self):
+        """The old integer path is a subset of the numeric one."""
+        df = pd.DataFrame({"easting": [1.0], "northing": [2.0],
+                           "LMZ_time_0": [10.0], "LMZ_time_1": [20.0], "LMZ_time_2": [30.0]})
+        md = self._metadata("gate_time", "LMZ_time")
+        md["dimensions"]["gate_time"]["centers"] = [0, 1, 2]
+
+        ds = Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert ds["lmz_time"].dims == ("index", "gate_time")
+        assert ds["lmz_time"].values[0].tolist() == [10.0, 20.0, 30.0]
+
+
+class TestRawDataGroup:
+    """A yml key names the variable; raw_data_group names the file's column group."""
+
+    GATES = TestNumericColumnFolding.GATES
+
+    @staticmethod
+    def _md(variable, group, centers=None):
+        md = TestNumericColumnFolding._metadata("gate_time", group)
+        if centers is not None:
+            md["dimensions"]["gate_time"]["centers"] = centers
+        entry = md["variables"].pop(group)
+        entry["raw_data_group"] = group
+        md["variables"][variable] = entry
+        return md
+
+    @staticmethod
+    def _frame(group, values_by_suffix):
+        df = pd.DataFrame({"easting": [1.0], "northing": [2.0]})
+        for suffix, value in values_by_suffix.items():
+            df[f"{group}_{suffix}"] = value
+        return df
+
+    def test_float_suffixed_group_renames(self):
+        df = self._frame("S0X_time", {"5.426e-05": 5.426e-05,
+                                      "1.086e-05": 1.086e-05,
+                                      "3.256e-05": 3.256e-05})
+
+        ds = Tabular.read(df, metadata_file=self._md("S0X", "S0X_time"), spatial_ref=SPATIAL_REF)
+
+        assert "s0x" in ds and "s0x_time" not in ds
+        assert ds["s0x"].dims == ("index", "gate_time")
+        np.testing.assert_allclose(ds["s0x"].values[0], self.GATES)
+
+    def test_integer_suffixed_group_renames(self):
+        df = self._frame("LMZ_time", {0: 10.0, 1: 20.0, 2: 30.0})
+
+        ds = Tabular.read(df, metadata_file=self._md("LMZ", "LMZ_time", centers=[0, 1, 2]),
+                          spatial_ref=SPATIAL_REF)
+
+        assert ds["lmz"].values[0].tolist() == [10.0, 20.0, 30.0]
+
+    def test_single_column_group_renames(self):
+        df = self._frame("Q_time", {"1.0": 7.0})
+
+        ds = Tabular.read(df, metadata_file=self._md("Q", "Q_time", centers=[1.0]),
+                          spatial_ref=SPATIAL_REF)
+
+        assert ds["q"].dims == ("index", "gate_time")
+        assert ds["q"].values[0].tolist() == [7.0]
+
+    def test_explicit_columns_beat_the_group_field(self):
+        df = pd.DataFrame({"easting": [1.0], "northing": [2.0], "a": [5.0], "b": [6.0]})
+        md = self._md("AB", "AB_time", centers=[0, 1])
+        md["variables"]["AB"]["raw_data_columns"] = ["a", "b"]
+
+        ds = Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert ds["ab"].values[0].tolist() == [5.0, 6.0]
+
+    def test_unknown_group_raises_naming_key_and_stem(self):
+        df = pd.DataFrame({"easting": [1.0], "northing": [2.0]})
+        md = self._md("Z", "nope")
+
+        with pytest.raises(AssertionError, match="raw_data_group") as raised:
+            Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert "nope" in str(raised.value) and "Z" in str(raised.value)
+
+    def test_a_group_claimed_twice_raises_the_second_time(self):
+        df = self._frame("S0X_time", {"1.086e-05": 1.0, "3.256e-05": 2.0, "5.426e-05": 3.0})
+        md = self._md("S0X", "S0X_time")
+        md["variables"]["S0X2"] = dict(md["variables"]["S0X"])
+
+        with pytest.raises(AssertionError, match="S0X_time") as raised:
+            Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert "S0X2" in str(raised.value)
+
+    def test_a_key_that_is_its_own_column_wins(self):
+        """A key naming a real column takes the direct path; the group field on
+        it is inert, and the group needs its own entry like any other column."""
+        df = self._frame("Z_time", {1: 1.0, 2: 2.0})
+        df["Z"] = 9.0
+        md = self._md("Z", "Z_time", centers=[1.0, 2.0])
+        del md["variables"]["Z"]["dimensions"]  # direct columns are (index,) only
+        md["variables"]["Z_time"] = {"standard_name": "z_time", "long_name": "z_time",
+                                     "units": "-", "missing_value": -9999.0,
+                                     "dimensions": ["index", "gate_time"]}
+
+        ds = Tabular.read(df, metadata_file=md, spatial_ref=SPATIAL_REF)
+
+        assert ds["z"].dims == ("index",)
+        assert ds["z"].values.tolist() == [9.0]
+        assert ds["z_time"].values[0].tolist() == [1.0, 2.0]
 
 
 class TestAbcValidation:
