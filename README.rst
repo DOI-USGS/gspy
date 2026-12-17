@@ -11,7 +11,7 @@ Suggested Citations
 
 If you use this software to generate gspy conformant data we suggest citing the software itself.
 
-Foks, N.L., James, S. R., and Minsley, B. J. 2022. GSPy: Geophysical Data Standard in Python. U.S. Geological Survey software release. doi:10.5066/P9XNQVGQ
+Foks, N.L., James, S. R., Crosbie, J. W., Hoogenboom, B. E., and Minsley, B. J. 2026. GSpy: Geophysical Data Standard in Python Version 2 U.S. Geological Survey software release. doi:10.5066/P1YKVY2S
 
 The manuscript accompanying this software release defining the standard itself you can also cite the following.
 
