@@ -9,6 +9,7 @@ from xarray import open_dataset as xr_open_dataset
 from ._version import __version__
 from .utilities.encoding import restore_fill_values, restore_placeholders, unmasked
 from .utilities.plotting import patch_xarray_labels
+from .convert import quick_convert
 
 patch_xarray_labels()
 
