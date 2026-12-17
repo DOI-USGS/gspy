@@ -180,7 +180,7 @@ class Tabular(Dataset):
 
         """
         def column_matches(pattern, cols):
-            return [(c, int(pattern.match(c).group(1))) for c in cols if pattern.match(c)]
+            return [(c, float(pattern.match(c).group(1))) for c in cols if pattern.match(c)]
 
         tmp = xr.Dataset(attrs={})
         self = cls(tmp)
@@ -279,7 +279,13 @@ class Tabular(Dataset):
                 if 'raw_data_columns' in item:
                     for raw_key in item['raw_data_columns']:
                         del column_counts[raw_key]
-                column_counts[key] = 0
+                    column_counts[key] = 0
+                elif 'raw_data_group' in item:
+                    # The group's count moves to the renamed key, so the file's
+                    # stem is not also ingested whole.
+                    column_counts[key] = column_counts.pop(item['raw_data_group'], 0)
+                else:
+                    column_counts[key] = 0
 
         # Now we have all dimensions and coordinates defined.
         # Start adding the data variables
@@ -316,8 +322,16 @@ class Tabular(Dataset):
                     if 'raw_data_columns' in var_meta:
                         values = file.df[var_meta['raw_data_columns']].values
                     
-                    # if variable has multiple columns with [i] increment, to be combined
-                    elif (var in column_counts) and (column_counts[var] > 1):
+                    # if variable has multiple columns with [i] increment, to be
+                    # combined — or names a group of them through raw_data_group
+                    elif (var_meta.get('raw_data_group') is not None
+                          or ((var in column_counts) and (column_counts[var] > 1))):
+                        stem = var_meta.get('raw_data_group', var)
+                        if 'raw_data_group' in var_meta and column_counts[var] < 1:
+                            raise AssertionError(
+                                f"No columns to fold into '{var}': its raw_data_group '{stem}' "
+                                "names no column group in the file, or another variable "
+                                "already claims it")
 
                         # # Check whether the column header starts with 1 or 0
                         # starts_from_one = not ((f"{var}[0]" in file.df) or (f"{var}_0" in file.df))
@@ -328,12 +342,16 @@ class Tabular(Dataset):
                         # key = "{0}[{1}]" if delim == "[]" else "{0}_{1}"
                         # values = file.df[[key.format(var, i+starts_from_one) for i in range(column_counts[var])]].values
 
-                        # {variable}_[0], {variable}_[1], {variable}_[2], ...
-                        bracket_pat = re.compile(rf"^{re.escape(var)}\[(\d+)\]$")
+                        # A suffix is a number: an index (0, 12) or a gate time
+                        # (1.086e-05), and the captured value orders the columns.
+                        number = r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"
+
+                        # {stem}[0], {stem}[1], {stem}[2], ...
+                        bracket_pat = re.compile(rf"^{re.escape(stem)}\[{number}\]$")
                         bracket_matches = column_matches(bracket_pat, file.df.columns)
 
-                        # {variable}_0, {variable}_1, {variable}_2, ...
-                        underscore_pat = re.compile(rf"^{re.escape(var)}_(\d+)$")
+                        # {stem}_0, {stem}_1, {stem}_2, ...
+                        underscore_pat = re.compile(rf"^{re.escape(stem)}_{number}$")
                         underscore_matches = column_matches(underscore_pat, file.df.columns)
 
                         # Decide the format, assert if neither format is present
@@ -342,10 +360,10 @@ class Tabular(Dataset):
                         elif underscore_matches:
                             matches = underscore_matches
                         else:
-                            raise AssertionError(f"No columns found for '{var}' in either '{var}[i]' or '{var}_i' format.")
+                            raise AssertionError(f"No columns found for '{var}' in either '{stem}[i]' or '{stem}_i' format.")
 
                         # ensure columns are sorted numerically and find start/end
-                        matches.sort(key=lambda x: x[1])          # sort by captured integer
+                        matches.sort(key=lambda x: x[1])          # sort by captured number
                         matches = [label for label, idx in matches]
                         values = file.df[matches].values
 

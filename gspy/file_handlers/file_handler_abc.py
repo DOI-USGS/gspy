@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 from inspect import isabstract
 from pandas import DataFrame
@@ -251,10 +252,16 @@ class file_handler(ABC):
             if '[' in col:
                 col = col.split('[')[0]
             elif '_' in col:
-                uparts = col.rsplit('_',-1)
+                uparts = col.rsplit('_', -1)
                 ubase = '_'.join(uparts[:-1])
                 ulast = uparts[-1] if len(uparts) > 1 else ''
-                if ulast.isdigit():
+                # Any finite number groups the column: an index (0, 12) or a gate
+                # time (1.086e-05). 'nan'/'inf' parse, but no reader matches them.
+                try:
+                    suffix_is_numeric = math.isfinite(float(ulast))
+                except ValueError:
+                    suffix_is_numeric = False
+                if suffix_is_numeric:
                     col = ubase
             if col in out:
                 out[col] += 1
