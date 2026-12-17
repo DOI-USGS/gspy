@@ -86,6 +86,29 @@ class TestLineRows:
         assert counts.min() == 1 and counts.max() == 1
 
 
+class TestLineRuns:
+
+    def test_runs_come_in_file_order(self):
+        runs = station_ds(np.arange(6), [0] * 6, line=[1, 1, 2, 2, 1, 1]).gs.line_runs()
+        assert np.array_equal(runs['value'], [1.0, 2.0, 1.0])
+        assert np.array_equal(runs['start'], [0, 2, 4])
+        assert np.array_equal(runs['stop'], [2, 4, 6])
+
+    def test_a_rows_line_is_found_by_its_run(self):
+        runs = station_ds(np.arange(6), [0] * 6, line=[1, 1, 2, 2, 1, 1]).gs.line_runs()
+        row = 3
+        assert runs['value'][np.searchsorted(runs['start'], row, side='right') - 1] == 2.0
+
+    def test_a_group_with_no_line_is_one_run(self):
+        runs = station_ds([0, 1, 2], [0, 1, 2]).gs.line_runs()
+        assert list(runs['value']) == [None]
+        assert list(runs['start']) == [0] and list(runs['stop']) == [3]
+
+    def test_a_group_with_no_tabular_dimension_has_no_runs(self):
+        runs = xr.Dataset().gs.line_runs()
+        assert all(runs[k].size == 0 for k in ('value', 'start', 'stop'))
+
+
 class TestXY:
 
     def test_projected_x_is_preferred_over_a_longitude_column(self):
