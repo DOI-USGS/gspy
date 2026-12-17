@@ -6,6 +6,7 @@ from numpy import dtype as npdtype
 from xarray import DataArray as xr_DataArray
 from xarray import DataTree as xr_DataTree
 from xarray import register_dataarray_accessor
+from pandas.api.types import is_string_dtype
 from ..metadata.Metadata import Metadata
 from ..utilities.encoding import fill_value
 from pandas import Series
@@ -177,7 +178,7 @@ class DataArray:
                 assert "dimensions" in kwargs, ValueError(f"dimensions must be specified for variable {name}")
 
         if nd > 0:
-            if not isinstance(values[0], str):
+            if not cls.is_text(values):
                 kwargs['valid_range'] = cls.valid_range(values, name=name, **kwargs)
 
         kwargs['grid_mapping'] = kwargs.pop('grid_mapping', 'spatial_ref')
@@ -207,6 +208,15 @@ class DataArray:
         return out
 
     @staticmethod
+    def is_text(values):
+        """Whether an array of values holds text.
+
+        pandas 3 reads text columns as a StringDtype whose missing values are
+        floats, so the first entry alone cannot tell text from numbers.
+        """
+        return len(values) > 0 and (isinstance(values[0], str) or is_string_dtype(values))
+
+    @staticmethod
     def catch_nan(values, name, **kwargs):
         """Replace NaNs with the defined missing_value in the metadata.
 
@@ -232,7 +242,7 @@ class DataArray:
 
         """
 
-        if isinstance(values[0], str):
+        if DataArray.is_text(values):
             return values
 
         nv = kwargs.get('missing_value', 'not_defined')

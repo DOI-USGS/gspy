@@ -4,6 +4,7 @@ These are small enough to test directly, which is where the metadata rules that
 the rest of gspy relies on actually live.
 """
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from gspy.gs_dataarray.Coordinate import Coordinate
@@ -183,6 +184,24 @@ class TestVariableMetadata:
             DataArray.from_values("v", values=np.r_[1.0, 2.0],
                                   dimensions=["index", "channel"], **MD)
 
+    def test_from_values_skips_valid_range_for_a_pandas_text_column(self):
+        """pandas 3 reads text as StringDtype whose missing values are floats.
+
+        A NaN in the first row must not make the column look numeric: valid_range
+        would reduce text with nanmin and die in numpy's type dispatch.
+        """
+        values = pd.Series([np.nan, "2021-01-20", "2021-01-21"]).values  # read_csv dtype
+
+        v = DataArray.from_values("v", values=values, dimensions=["index"],
+                                  **{**MD, "missing_value": -9999.0})
+
+        assert "valid_range" not in v.attrs
+        assert v[1].item() == "2021-01-20"
+
+    def test_a_leading_nan_does_not_make_a_numeric_column_text(self):
+        v = DataArray.from_values("v", values=np.r_[np.nan, 2.0], dimensions=["index"], **MD)
+        assert np.allclose(v.attrs["valid_range"], [2.0, 2.0])
+
 
 class TestMissingValues:
 
@@ -196,6 +215,35 @@ class TestMissingValues:
 
     def test_strings_pass_straight_through(self):
         assert DataArray.catch_nan(np.array(["a", "b"]), "v").tolist() == ["a", "b"]
+
+    def test_pandas_text_with_a_missing_first_row_passes_straight_through(self):
+        values = pd.Series([np.nan, "a", "b"]).values  # read_csv dtype
+        out = DataArray.catch_nan(values, "v", missing_value=-9999.0)
+        assert out.tolist()[1:] == ["a", "b"]
+        assert pd.isna(out[0]), "a numeric fill must not be forced into a text column"
+
+
+class TestIsText:
+
+    @pytest.mark.parametrize("values", [
+        pd.Series([np.nan, "a"]).values,           # pandas 3 read_csv text, missing first
+        pd.array([np.nan, "a"], dtype="string"),
+        pd.array(["a", "b"], dtype="string"),
+        np.array(["a", "b"]),                      # numpy unicode
+        ["a", "b"],                                # bare list of strings
+    ])
+    def test_text_is_text(self, values):
+        assert DataArray.is_text(values)
+
+    @pytest.mark.parametrize("values", [
+        np.r_[np.nan, 2.0],                        # numeric, missing first
+        np.array([1.0, 2.0]),
+        np.array([1, 2]),
+        np.array(["2021-01-20"], dtype="datetime64[D]"),
+        np.array([np.nan, 1.0], dtype=object),     # numbers boxed in object dtype
+    ])
+    def test_numbers_are_not_text(self, values):
+        assert not DataArray.is_text(values)
 
     def test_valid_range_ignores_nans(self):
         assert np.allclose(DataArray.valid_range(np.r_[1.0, np.nan, 5.0], "v"), [1.0, 5.0])
