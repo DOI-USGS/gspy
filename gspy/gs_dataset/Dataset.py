@@ -88,9 +88,12 @@ class Dataset:
         variable called ``fallback``, and to None when neither is present.
 
         """
+        # The Variables' own attrs: indexing the Dataset would build a DataArray,
+        # with its coordinates, for every name tried.
+        variables = self._obj.variables
         for name in names:
-            for var in self._obj.variables:
-                if self._obj[var].attrs.get('standard_name') == name:
+            for var, variable in variables.items():
+                if variable.attrs.get('standard_name') == name:
                     return var
 
         return fallback if fallback in self._obj else None
@@ -197,6 +200,42 @@ class Dataset:
                 out[key] = np.flatnonzero(inverse == k)
 
         return out
+
+    def line_runs(self) -> dict:
+        """Each run of rows a line was flown in, in file order.
+
+        A line flown in several pieces is several runs. As big as the runs,
+        never the rows: a row's line is
+        ``value[searchsorted(start, row, side='right') - 1]``.
+
+        Returns
+        -------
+        out : dict
+            'value' (the line of each run, None for a group with no line
+            variable), 'start' and 'stop' (int64 row positions, stop
+            exclusive).
+
+        """
+        pieces = []
+        for value, positions in self.line_rows().items():
+            if isinstance(positions, slice):
+                pieces.append((value, positions.start, positions.stop))
+                continue
+
+            # Interleaved rows split where the positions stop running on by one.
+            for run in np.split(positions, np.flatnonzero(np.diff(positions) != 1) + 1):
+                pieces.append((value, int(run[0]), int(run[-1]) + 1))
+
+        pieces.sort(key=lambda piece: piece[1])
+
+        value = np.empty(len(pieces), dtype=object)
+        value[:] = [piece[0] for piece in pieces]
+        if all(v is not None for v in value):
+            value = np.array(list(value))
+
+        return {'value': value,
+                'start': np.array([piece[1] for piece in pieces], dtype=np.int64),
+                'stop': np.array([piece[2] for piece in pieces], dtype=np.int64)}
 
     def distance_along_lines(self) -> np.ndarray:
         """Cumulative distance travelled along each line, restarting at its first row.
