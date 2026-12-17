@@ -51,7 +51,7 @@ def read_stm(filename, **kwargs):
         if text.lower().startswith('system' + _BEGIN):
             return {'format': 'block'} | _read_blocks(lines, filename)
 
-        if text.lower().split(',')[0].strip() == 'freq':
+        if re.split(r'[,\s]+', text.lower())[0] == 'freq':  # comma- or whitespace-separated
             return {'format': 'table'} | _read_table(lines, filename)
 
         break
@@ -107,13 +107,14 @@ def _read_blocks(lines, filename):
 
 
 def _read_table(lines, filename):
-    """A column per name in the header row."""
+    """A column per name in the header row, separated by commas or whitespace."""
     rows = [t for t in (_strip(line) for line in lines) if t != '']
-    names = [_key(name) for name in rows[0].split(',')]
+    comma = ',' in rows[0]
+    names = [_key(name) for name in (rows[0].split(',') if comma else rows[0].split())]
 
     columns = {name: [] for name in names}
     for row in rows[1:]:
-        entries = [entry.strip() for entry in row.split(',')]
+        entries = [e.strip() for e in (row.split(',') if comma else row.split())]
         if len(entries) != len(names):
             raise ValueError(f"Row '{row}' of {filename} has {len(entries)} entries "
                              f"where its header names {len(names)} columns")

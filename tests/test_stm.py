@@ -126,6 +126,26 @@ class TestParsingTables:
         assert stm["tzoff"] == [0.0] * 6
         assert stm["rzoff"] == [0.0] * 6
 
+    def test_a_whitespace_separated_table_reads_too(self, tmp_path):
+        """Deliveries like Morrill_Resolve_System.stm carry the same coil pair
+        table with whitespace, rather than commas, between the columns."""
+        table = ("freq   tor    tmom      tx      ty      tzoff  ror     rmom       rx    ry      rzoff\n"
+                 "380\tz\t1\t0\t0\t0\tz\t1\t7.93\t0\t0\n"
+                 "1776\tz\t1\t0\t0\t0\tz\t1\t7.91\t0\t0\n"
+                 "3345\tx\t-1\t0\t0\t0\tx\t1\t9.03\t0\t0\n"
+                 "8171\tz\t1\t0\t0\t0\tz\t1\t7.91\t0\t0\n"
+                 "41020\tz\t1\t0\t0\t0\tz\t1\t7.91\t0\t0\n"
+                 "129550\tz\t1\t0\t0\t0\tz\t1\t7.89\t0\t0\n")
+        path = tmp_path / "Morrill_Resolve_System.stm"
+        path.write_text(table)
+
+        stm = read_stm(str(path))
+
+        assert stm["format"] == "table"
+        assert stm["freq"] == [380.0, 1776.0, 3345.0, 8171.0, 41020.0, 129550.0]
+        assert stm["tor"] == ["z", "z", "x", "z", "z", "z"]
+        assert list(System.metadata_from_stm(str(path))) == ["fdem_system"]
+
 
 class TestChoosingTheFamily:
 
