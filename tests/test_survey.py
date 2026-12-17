@@ -271,6 +271,13 @@ class TestDimensions:
         assert res.sizes["z"] == 5
         assert set(res.dims) == {"z", "y", "x"}
 
+    def test_a_raster_geotransform_is_gdals_string(self, tifs_survey):
+        """GDAL's form, six numbers in a string, which rioxarray reads back."""
+        grid = tifs_survey["derived_products/mag_map"].to_dataset()
+        assert isinstance(grid["spatial_ref"].attrs["GeoTransform"], str)
+        assert grid.rio.transform().to_gdal() == tuple(
+            float(v) for v in grid["spatial_ref"].attrs["GeoTransform"].split())
+
 
 @pytest.fixture(scope="module")
 def resolve_systems():

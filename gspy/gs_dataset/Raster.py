@@ -149,7 +149,7 @@ class Raster(Dataset):
                 values[i, :, :] = ds.values
 
         # Add the tranform to the spatial ref
-        self._obj.spatial_ref.attrs['GeoTransform'] = cached_transform.to_gdal()
+        self._obj.spatial_ref.attrs['GeoTransform'] = " ".join(map(str, cached_transform.to_gdal()))
 
         # Add GS metadata to each matching coordinate in the file.
         coordinates = json_metadata['coordinates']
